@@ -148,6 +148,45 @@ describe('stale-precondition retries', () => {
 describe('superseded intents', () => {
   const PIN_KEY = '["scope","sess-1","PATCH",{"pinned":true}]'
 
+  it('rechecks intent when a retry snapshot returns after a newer unpin', async () => {
+    const mutate = createSessionMutationClient()
+    const committed: boolean[] = []
+    let current = true
+    let reads = 0
+    const result = await mutate(
+      PIN_KEY,
+      async () => {
+        reads += 1
+
+        if (reads === 1) {
+          return snapshot(12)
+        }
+
+        // The retry is already reading when the user unpins. It sees that write's revision.
+        current = false
+        await mutate(
+          '["scope","sess-1","PATCH",{"pinned":false}]',
+          async () => snapshot(13),
+          async () => {
+            committed.push(false)
+          }
+        )
+        return snapshot(14)
+      },
+      async identity => {
+        if (identity.expected_revision === 12) {
+          throw new Error('revision_conflict')
+        }
+
+        committed.push(true)
+      },
+      { stalePreconditionRetries: STALE_PRECONDITION_RETRIES, shouldRetry: () => current }
+    ).catch((error: unknown) => error)
+
+    expect(committed).toEqual([false])
+    expect(isSessionMutationSuperseded(result)).toBe(true)
+  })
+
   it('stops before re-reading and replaying a pin a newer unpin superseded', async () => {
     let reads = 0
     let writes = 0

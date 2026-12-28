@@ -71,6 +71,7 @@ import { sessionNeedsInput } from '@/store/session-card-wait'
 import { unpinSessionDurable } from '@/store/session-pin-sync'
 import { isSessionRemovalPending } from '@/store/session-removal'
 import { requestForSessionProfile } from '@/store/session-request-router'
+import { sessionRowForOwner } from '@/store/session-row-owner'
 import {
   $botChatScopes,
   $sessionStates,
@@ -966,9 +967,14 @@ export function SessionTilePane({ storedSessionId }: { storedSessionId: string }
  *  amount of activity would ever move it into recents. */
 export function tileStoredRow(storedSessionId: string): SessionInfo | undefined {
   const match = (s: SessionInfo) => sessionMatchesStoredId(s, storedSessionId)
+  const rows = ownerLookupSessionRows()
+  // The tile's own owner decides between same-id rows (a copied profile, or the same chat listed
+  // from two connections): taking the first match let its pin write target the wrong copy.
+  const owner = tileOwnerRoute($sessionTiles.get(), rows, storedSessionId)
 
   return (
-    ownerLookupSessionRows().find(match) ??
+    sessionRowForOwner(storedSessionId, owner) ??
+    rows.find(match) ??
     $projectTree
       .get()
       .flatMap(p => [

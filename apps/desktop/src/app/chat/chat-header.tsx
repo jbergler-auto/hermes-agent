@@ -25,7 +25,9 @@ export interface ChatHeaderProps {
   activeSessionId: null | string
   isRoutedSessionView: boolean
   onDeleteSelectedSession: () => void
-  onToggleSelectedPin: () => void
+  /** Receives the open chat's exact row, so a same-id copy on another connection or profile
+   *  never takes this chat's pin edit. */
+  onToggleSelectedPin: (session?: SessionInfo) => void
   selectedSessionId: null | string
 }
 
@@ -118,7 +120,7 @@ export function ChatHeader({
         <SessionActionsMenu
           align="start"
           onDelete={selectedSessionId ? onDeleteSelectedSession : undefined}
-          onPin={selectedSessionId ? onToggleSelectedPin : undefined}
+          onPin={selectedSessionId ? () => onToggleSelectedPin(activeStoredSession ?? undefined) : undefined}
           pinned={selectedIsPinned}
           profile={activeStoredSession?.profile}
           sessionId={selectedSessionId || activeSessionId || ''}

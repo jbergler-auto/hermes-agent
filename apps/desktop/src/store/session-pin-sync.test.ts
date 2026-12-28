@@ -29,6 +29,7 @@ vi.mock('@/hermes', () => ({
   }
 }))
 
+import type { SidebarProjectTree } from '@/app/chat/sidebar/projects/workspace-groups'
 import { simplifiedPins } from '@/app/chat/sidebar/simplified-session-model'
 import { translateNow } from '@/i18n'
 import { $primaryGatewayRoute } from '@/store/gateway-primary-route'
@@ -36,6 +37,7 @@ import { $pinnedSessionIds, unpinSession } from '@/store/layout'
 import { $portalNonExplicitShelfSessions, $portalProjectSessions } from '@/store/portal-projects'
 import { $portalCarriedSessions, $portalNoProjectPreviewSessions } from '@/store/portal-projects-carried'
 import { $activeGatewayProfile } from '@/store/profile'
+import { $projectTree } from '@/store/projects'
 import {
   $cronSessions,
   $messagingSessions,
@@ -105,6 +107,7 @@ beforeEach(() => {
   $portalNonExplicitShelfSessions.set({})
   $portalCarriedSessions.set({})
   $portalNoProjectPreviewSessions.set({})
+  $projectTree.set([])
   $primaryGatewayRoute.set({ connectionId: null, mode: null })
   $removedSessionIds.set(new Set())
   // Pin sync only reconciles for a published connection whose scope the
@@ -128,6 +131,7 @@ afterEach(() => {
   $portalNonExplicitShelfSessions.set({})
   $portalCarriedSessions.set({})
   $portalNoProjectPreviewSessions.set({})
+  $projectTree.set([])
   $primaryGatewayRoute.set({ connectionId: null, mode: null })
   $removedSessionIds.set(new Set())
   setConnection(null)
@@ -1299,7 +1303,8 @@ describe('pin write intent races', () => {
       const root = row('root', { _lineage_ids: ['tip1'], _lineage_root_id: 'root', pinned: true, profile: 'home' })
       $sessions.set([tip, root])
       await flush()
-      $pinnedSessionIds.set(['tip1'])
+      // The pins are a cache here, not this test's edits: the click below is the only edit.
+      withoutPinIntent(() => $pinnedSessionIds.set(['tip1']))
       await flush()
       patch.mockClear()
 
@@ -1312,6 +1317,221 @@ describe('pin write intent races', () => {
     } finally {
       $activeGatewayProfile.set('default')
     }
+  })
+})
+
+describe('durable unpin owner and journal key', () => {
+  it.each([true, false])('releases a held pin for a secondary row with server flag %s', async pinned => {
+    const other = row('kept', { connection_id: 'remote-b', profile: 'default', pinned })
+    $sessions.set([other])
+    withoutPinIntent(() => $pinnedSessionIds.set(['kept']))
+    await flush()
+    patch.mockClear()
+    unpinSessionDurable('kept', other)
+    await flush()
+
+    // The menu stops offering Unpin: the hold belonged to this window, not the remote chat.
+    expect($pinnedSessionIds.get()).toEqual([])
+
+    if (pinned) {
+      expect(patch.mock.calls).toEqual([['kept', false, { connectionId: 'remote-b', profile: 'default' }]])
+    } else {
+      // The remote copy already says unpinned; a local release is the whole edit.
+      expect(patch).not.toHaveBeenCalled()
+    }
+  })
+
+  it('keeps a held pin while the active connection has its own copy of the id', async () => {
+    const active = row('twinned', { pinned: true, profile: 'default' })
+    const other = row('twinned', { connection_id: 'remote-b', profile: 'default', pinned: true })
+    $sessions.set([active, other])
+    await flush()
+    expect($pinnedSessionIds.get()).toEqual(['twinned'])
+    patch.mockClear()
+
+    unpinSessionDurable('twinned', other)
+    await flush()
+
+    // The active chat keeps its pin; only the remote copy is written.
+    expect($pinnedSessionIds.get()).toEqual(['twinned'])
+    expect(patch.mock.calls).toEqual([['twinned', false, { connectionId: 'remote-b', profile: 'default' }]])
+  })
+
+  it('routes an untagged primary row to the primary after a gateway pick', async () => {
+    $primaryGatewayRoute.set({ connectionId: null, mode: 'local' })
+    setConnection(remote('gw-b'))
+    const primary = row('primary-copy', { profile: 'default', pinned: true })
+    $sessions.set([primary])
+    await flush()
+    patch.mockClear()
+
+    unpinSessionDurable('primary-copy', primary)
+    await flush()
+
+    // The resolved owner, not the foreground gateway: a bare row used to reach gw-b.
+    expect(patch.mock.calls).toEqual([['primary-copy', false, { connectionId: 'local', profile: 'default' }]])
+  })
+
+  it('journals an active row under the same bare key a later pin uses', async () => {
+    const active = row('one-key', { connection_id: 'local', profile: 'work', pinned: true })
+    $sessions.set([active])
+    await flush()
+    const unpinWrite = deferred<{ ok: boolean }>()
+    patch.mockImplementationOnce(() => unpinWrite.promise)
+    patch.mockClear()
+
+    unpinSessionDurable('one-key', active)
+    await flush()
+
+    // The unpin lives under the bare id, exactly where `pinSession` would put the next edit.
+    expect(Object.keys(readPinIntents())).toEqual(['one-key'])
+    expect(readPinIntents()['one-key']).toMatchObject({ pinned: false })
+
+    // The user pins again while that unpin is still on the wire: one entry, one newer rev.
+    $pinnedSessionIds.set(['one-key'])
+    await flush()
+    expect(Object.keys(readPinIntents())).toEqual(['one-key'])
+    expect(readPinIntents()['one-key']).toMatchObject({ pinned: true })
+
+    // The older unpin acknowledging must not clear the newer pin or undo it.
+    unpinWrite.resolve({ ok: true })
+    await flush()
+    await flush()
+
+    expect(readPinIntents()['one-key']?.pinned ?? true).toBe(true)
+    expect(patch.mock.calls.map(call => call.slice(0, 2))).toEqual([
+      ['one-key', false],
+      ['one-key', true]
+    ])
+  })
+
+  it('unpins every held id of one conversation in a single batch', async () => {
+    const root = row('root', { _lineage_ids: ['old-tip', 'root'], _lineage_root_id: 'root', pinned: true })
+    $sessions.set([root])
+    await flush()
+    withoutPinIntent(() => $pinnedSessionIds.set(['old-tip', 'root']))
+    await flush()
+    patch.mockClear()
+
+    unpinSessionDurable('root', root)
+    await flush()
+
+    // No alias is left holding the chat in Pinned, so nothing re-PATCHes it later.
+    expect($pinnedSessionIds.get()).toEqual([])
+    expect(
+      patch.mock.calls
+        .map(call => call.slice(0, 2))
+        .sort()
+    ).toEqual([
+      ['old-tip', false],
+      ['root', false]
+    ])
+  })
+
+  it('keeps a 503 owner_unavailable refusal journaled for a retry', async () => {
+    const remoteRow = row('ownerless', { connection_id: 'remote-b', pinned: true, profile: 'default' })
+    $sessions.set([remoteRow])
+    await flush()
+    patch.mockClear()
+    // The standalone server's retryable answer: the nested `profile_mismatch` is not the verdict.
+    patch.mockImplementationOnce(() =>
+      Promise.reject(new Error('503: owner_unavailable: profile_mismatch: owner unknown'))
+    )
+
+    unpinSessionDurable('ownerless', remoteRow)
+    await flush()
+    await flush()
+
+    const key = pinIntentKey('ownerless', { connectionId: 'remote-b', profile: 'default' })
+    expect(readPinIntents()[key]).toMatchObject({ connectionId: 'remote-b', pinned: false })
+  })
+
+  it('restores the painted row after a transient unpin failure so a retry unpins again', async () => {
+    const remoteRow = row('flaky', { connection_id: 'remote-b', pinned: true, profile: 'default' })
+    $sessions.set([remoteRow])
+    await flush()
+    patch.mockClear()
+    patch.mockImplementationOnce(() => Promise.reject(new Error('503: upstream unavailable')))
+
+    unpinSessionDurable('flaky', remoteRow)
+    await flush()
+    await flush()
+
+    // The server still holds the pin: the row says so again, so the next click repeats the unpin.
+    expect($sessions.get()[0]?.pinned).toBe(true)
+
+    patch.mockClear()
+    unpinSessionDurable('flaky', remoteRow)
+    await flush()
+
+    expect(patch.mock.calls).toEqual([['flaky', false, { connectionId: 'remote-b', profile: 'default' }]])
+  })
+
+  it('restores the painted row after a permanent unpin refusal', async () => {
+    const remoteRow = row('denied-row', { connection_id: 'remote-b', pinned: true, profile: 'default' })
+    $sessions.set([remoteRow])
+    await flush()
+    patch.mockClear()
+    patch.mockImplementationOnce(() => Promise.reject(new Error('403: {"detail":"permission_denied"}')))
+
+    unpinSessionDurable('denied-row', remoteRow)
+    await flush()
+    await flush()
+
+    expect($sessions.get()[0]?.pinned).toBe(true)
+    expect(notifyErrorMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('rolls back a refused pin and drops it from the pin set', async () => {
+    $sessions.set([row('refused-pin', { pinned: false })])
+    await flush()
+    patch.mockImplementationOnce(() => Promise.reject(new Error('403: {"detail":"permission_denied"}')))
+
+    $pinnedSessionIds.set(['refused-pin'])
+    await flush()
+    await flush()
+
+    // The chat looks unpinned again, and the refused id is not left in the local set to be
+    // re-adopted from the row this module painted itself.
+    expect($sessions.get()[0]?.pinned).toBe(false)
+    expect($pinnedSessionIds.get()).not.toContain('refused-pin')
+  })
+
+  it('unpins then re-pins a chat that exists only in the project tree', async () => {
+    const projectRow = row('project-only', { pinned: true, profile: 'default' })
+    $projectTree.set([
+      {
+        id: 'home',
+        isNoProject: true,
+        label: 'Home',
+        name: 'Home',
+        path: '/home',
+        previewSessions: [projectRow],
+        repos: [],
+        sessionCount: 1
+      } as unknown as SidebarProjectTree
+    ])
+    await flush()
+    // A chat past the recents page keeps its pin in the local set; the tree is the only row.
+    withoutPinIntent(() => $pinnedSessionIds.set(['project-only']))
+    await flush()
+    patch.mockClear()
+
+    unpinSessionDurable('project-only', projectRow)
+    await flush()
+
+    expect(patch.mock.calls.map(call => call.slice(0, 2))).toEqual([['project-only', false]])
+    // The tree's copy is the only one the tab menu reads: it must show the unpinned state.
+    expect($projectTree.get()[0]?.previewSessions?.[0]?.pinned).toBe(false)
+
+    $pinnedSessionIds.set(['project-only'])
+    await flush()
+
+    // The re-pin is sent, not left pending: `loadedRowFor` reaches the tree-only row.
+    expect(patch.mock.calls.map(call => call.slice(0, 2))).toEqual([
+      ['project-only', false],
+      ['project-only', true]
+    ])
   })
 })
 

@@ -72,9 +72,15 @@ export function isPinOnlySessionMutationPayload(payload: Record<string, unknown>
 export function createSessionMutationClient() {
   const pending = new Map<string, Promise<SessionMutationIdentity>>()
 
-  return async function mutate<T>(key: string, read: () => Promise<SessionMutationSnapshot>,
+  return function mutate<T>(key: string, read: () => Promise<SessionMutationSnapshot>,
     send: (identity: SessionMutationIdentity) => Promise<T>,
-    { importing = false, stalePreconditionRetries = 0, shouldRetry }: SessionMutationOptions = {}): Promise<T> {
+    options: SessionMutationOptions = {}): Promise<T> {
+    return attempt(key, read, send, options, false)
+  }
+
+  async function attempt<T>(key: string, read: () => Promise<SessionMutationSnapshot>,
+    send: (identity: SessionMutationIdentity) => Promise<T>,
+    { importing = false, stalePreconditionRetries = 0, shouldRetry }: SessionMutationOptions, isRetry: boolean): Promise<T> {
     let prepared = pending.get(key)
     if (!prepared) {
       prepared = read().then(snapshot => {
@@ -94,6 +100,13 @@ export function createSessionMutationClient() {
       // one (a retry), and evicting that would lose its fence.
       if (pending.get(key) === prepared) { pending.delete(key) }
       throw error
+    }
+    // A newer edit can commit while this retry's snapshot is being read. Its fresh revision
+    // would let this older payload overwrite that edit, so re-ask the gate immediately before
+    // sending and retire only this attempt's identity.
+    if (isRetry && shouldRetry && !shouldRetry()) {
+      if (pending.get(key) === prepared) { pending.delete(key) }
+      throw new SessionMutationSupersededError()
     }
     try {
       const result = await send(identity)
@@ -119,11 +132,11 @@ export function createSessionMutationClient() {
           if (shouldRetry && !shouldRetry()) {
             throw new SessionMutationSupersededError()
           }
-          return mutate(key, read, send, {
+          return attempt(key, read, send, {
             importing,
             shouldRetry,
             stalePreconditionRetries: stalePreconditionRetries - 1
-          })
+          }, true)
         }
       }
       throw error

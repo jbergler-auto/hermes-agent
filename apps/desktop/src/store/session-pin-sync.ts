@@ -55,16 +55,19 @@ import { $portalNonExplicitShelfSessions, $portalProjectSessions } from '@/store
 import { $portalCarriedSessions, $portalNoProjectPreviewSessions } from '@/store/portal-projects-carried'
 import { patchPortalSessionRows, type PortalSessionOwner, portalSessionRows } from '@/store/portal-session-rows'
 import { $activeGatewayProfile, normalizeProfileKey } from '@/store/profile'
+import { allProjectTreeSessions, patchProjectTreeSessions } from '@/store/project-tree'
 import {
   $connection,
   $cronSessions,
   $messagingSessions,
   $sessions,
+  $unlistedSessionOwnerRows,
   sessionMatchesStoredId,
   sessionPinId,
   setCronSessions,
   setMessagingSessions,
-  setSessions
+  setSessions,
+  setUnlistedSessionOwnerRows
 } from '@/store/session'
 import { isSessionNotFoundError } from '@/store/session-gone-latch'
 import { isSessionRemovalPending } from '@/store/session-removal'
@@ -114,13 +117,40 @@ function awaitingRefusedRetry(key: string, rev: number | undefined): boolean {
   return Boolean(last && last.rev === rev && Date.now() < last.retryAt)
 }
 
-/** A verdict no later write can change: the profile may not mutate this chat, or this app is too
- *  old to fence it. Every reconcile would resend the same doomed PATCH, so settle the intent once
- *  and surface the failure instead of oscillating on each list refresh. */
-const PERMANENT_PIN_REFUSALS = /permission_denied|client_upgrade_required|mutation_identity_required|profile_mismatch/
+/** A verdict that no retry can change: the permission may not mutate this chat, this app is too old
+ *  to fence it, or the row belongs to another profile. Every reconcile would resend the same doomed
+ *  PATCH, so settle the intent once and surface the failure instead of oscillating on each refresh. */
+const PERMANENT_PIN_REFUSALS: Record<string, true> = {
+  client_upgrade_required: true,
+  mutation_identity_required: true,
+  permission_denied: true,
+  profile_mismatch: true
+}
 
+/** Refusals that only say "try again later": owner discovery is a transient outage, not a verdict. */
+const RETRYABLE_PIN_REFUSALS: Record<string, true> = { owner_unavailable: true }
+
+/**
+ * Whether the gateway's answer is final for this write. Only the OUTERMOST refusal code decides:
+ * the standalone server answers `503: owner_unavailable: profile_mismatch: ...` while discovery
+ * cannot identify the running owner, and that `profile_mismatch` is a nested reason, not the
+ * verdict — treating it as permanent discarded an edit a later retry could apply (#148392).
+ */
 function isPermanentPinRefusal(error: unknown): boolean {
-  return PERMANENT_PIN_REFUSALS.test(String((error as Error)?.message ?? error))
+  const message = String((error as Error)?.message ?? error)
+  const status = Number(/^\s*(\d{3})\b/.exec(message)?.[1])
+
+  // Any 5xx is the server's own trouble; nothing about this write is settled by it.
+  if (Number.isFinite(status) && status >= 500) {
+    return false
+  }
+
+  const code = message
+    .toLowerCase()
+    .match(/[a-z][a-z_]+/g)
+    ?.find(token => PERMANENT_PIN_REFUSALS[token] === true || RETRYABLE_PIN_REFUSALS[token] === true)
+
+  return code !== undefined && PERMANENT_PIN_REFUSALS[code] === true
 }
 
 /** One toast per chat/action/cause: a list refresh retrying the same failure must not stack copies. */
@@ -506,16 +536,29 @@ function loadedSessionRows(): SessionInfo[] {
 }
 
 /**
- * The row a stored pin id resolves to, across every slice. Same tie-break as
- * `rowsByPinId`: when two profiles share the id, the write must target the
- * row the pull adopted — the active gateway's — or an unpin PATCHes the other
- * profile and the next page re-adopts the pin.
+ * Rows the list slices may not hold: a chat older than the recents page can live only in the
+ * project tree, and an unlisted chat resolves from its owner stub. `tileStoredRow` hands these out,
+ * so a pin toggle on one has to find its row here to know where to write.
+ */
+function unlistedPinRows(): SessionInfo[] {
+  return [...allProjectTreeSessions(), ...$unlistedSessionOwnerRows.get()].filter(row => ownedByPinScope(row))
+}
+
+/**
+ * The row a stored pin id resolves to, across every store a pin can live in. When this window's
+ * rows do not hold it, the project-only and unlisted rows are the last chance: a pinned chat
+ * outside recents is loaded only there, and returning nothing would leave its unpin or re-pin
+ * pending forever. Prefer the profile the pin set follows, as before.
  */
 function loadedRowFor(pinId: string): SessionInfo | undefined {
-  const rows = loadedSessionRows().filter(row => sessionMatchesStoredId(row, pinId))
   const gateway = normalizeProfileKey($activeGatewayProfile.get())
+  const pick = (rows: SessionInfo[]) =>
+    rows.find(row => normalizeProfileKey(row.profile) === gateway) ?? rows[0]
 
-  return rows.find(row => normalizeProfileKey(row.profile) === gateway) ?? rows[0]
+  return (
+    pick(loadedSessionRows().filter(row => sessionMatchesStoredId(row, pinId))) ??
+    pick(unlistedPinRows().filter(row => sessionMatchesStoredId(row, pinId)))
+  )
 }
 
 /**
@@ -556,7 +599,7 @@ function rowsByPinId(rows: readonly SessionInfo[]): Map<string, SessionInfo> {
 }
 
 /**
- * Paint the local intent onto every loaded row for `pinId`, in every slice.
+ * Paint the local intent onto every loaded row for `pinId`, in every store a pin can live in.
  *
  * Without this the cached row keeps the pre-toggle flag until a page replaces
  * it — and a row kept alive as a survivor (open tile, selection, recently
@@ -565,6 +608,14 @@ function rowsByPinId(rows: readonly SessionInfo[]): Map<string, SessionInfo> {
  * remote pin and re-listed the chat the user had just unpinned (and the mirror
  * image for a fresh pin). Rows without the flag (backend predating it) are left
  * alone so the pull still has no opinion on them.
+ *
+ * The project tree and unlisted owner stubs are included because a chat older
+ * than the recents page lives only there: leaving its copy stale made the menu
+ * keep offering Unpin and sent a second unpin instead of the re-pin.
+ *
+ * `optimisticOnly` inverts the paint into a rollback: only rows still carrying
+ * this feature's optimistic mark and still showing the value the failed write
+ * painted are restored, so a newer toggle's paint survives.
  */
 function applyRowPinned(
   pinId: string,
@@ -572,7 +623,8 @@ function applyRowPinned(
   profile?: null | string,
   markMatching = false,
   connectionId?: null | string,
-  installIdOf?: (connectionId: string) => string | undefined
+  installIdOf?: (connectionId: string) => string | undefined,
+  optimisticOnly = false
 ): void {
   // Session ids are only unique per profile; when the write names its owner,
   // leave a same-id twin in another profile carrying its own server flag.
@@ -602,9 +654,14 @@ function applyRowPinned(
     let changed = false
 
     const next = rows.map(row => {
+      const marked = (row as OptimisticSessionRow)[optimisticPin] === true
+      const stale = optimisticOnly
+        ? !marked || row.pinned === pinned
+        : row.pinned === pinned && (!markMatching || marked)
+
       if (
         typeof row.pinned !== 'boolean' ||
-        (row.pinned === pinned && (!markMatching || (row as OptimisticSessionRow)[optimisticPin])) ||
+        stale ||
         !sessionMatchesStoredId(row, pinId) ||
         !matchesPinnedConnection(row, portalOwner?.connectionId) ||
         (owner != null && normalizeProfileKey(row.profile) !== owner)
@@ -624,7 +681,9 @@ function applyRowPinned(
   setSessions(patchRows)
   setCronSessions(patchRows)
   setMessagingSessions(patchRows)
+  setUnlistedSessionOwnerRows(patchRows)
   patchPortalSessionRows(patchRows)
+  patchProjectTreeSessions(patchRows)
 }
 
 function trimmed(value?: null | string): string {
@@ -688,6 +747,45 @@ function pinWriteIntentGuard(id: string, key: string, rev: number | undefined): 
   }
 
   return () => readPinIntents()[key]?.rev === rev
+}
+
+/**
+ * Undo a failed write's optimistic paint. Only rows still carrying this module's paint marker for
+ * the edit's own owner are restored to the value the write replaced, so a newer toggle that
+ * repainted them keeps its state; and only while this generation's edit is still the latest word.
+ *
+ * A failed unpin used to leave its row `pinned: false`, so the next click reversed the action
+ * instead of retrying it, and a permanently refused pin left `settleCachedPin` trusting the row it
+ * had painted itself.
+ */
+function restorePinnedRow(
+  id: string,
+  pinned: boolean,
+  key: string,
+  row: SessionInfo | undefined,
+  generation: number,
+  shouldRetry: () => boolean,
+  installIdOf?: (connectionId: string) => string | undefined
+): void {
+  if (generation !== scopeGeneration || !shouldRetry()) {
+    return
+  }
+
+  const { connectionId, effectiveConnectionId, ownerPin, profile, resolvedProfile } = resolvePinWriteRoute(
+    id,
+    row,
+    readPinIntents()[key]
+  )
+
+  applyRowPinned(
+    id,
+    !pinned,
+    ownerPin.profile ? resolvedProfile : profile,
+    false,
+    ownerPin.connectionId ? effectiveConnectionId : connectionId,
+    installIdOf,
+    true
+  )
 }
 
 /** PATCH the flag, guarding reads against pages that predate the write. */
@@ -820,7 +918,13 @@ function carryAcceptedUnpins(unpinned: ReadonlyMap<string, string>): void {
  * Clearing it before the caller's branches keeps the nested reconcile an unpin
  * fires from seeing it as a tracked pin to write (#152798).
  */
-function settleCachedPin(pinId: string, row: { id: string; pinned?: boolean | null }): void {
+function settleCachedPin(pinId: string, row: SessionInfo): void {
+  // A row this module painted carries our own intent, not the server's answer: settling a cached
+  // pin against it would make the refusal look confirmed.
+  if (isOptimisticRow(row)) {
+    return
+  }
+
   const cachedId = unverified.has(pinId) ? pinId : unverified.has(row.id) ? row.id : null
 
   if (!cachedId) {
@@ -984,20 +1088,34 @@ function sendUnpin(key: string, intent: PinIntent): void {
       announcePinWriteFailure(key, id, false, error)
 
       if (isPermanentPinRefusal(error)) {
-        // Drop the doomed intent: a "keep" write is refused for this profile/app, and leaving it
-        // journaled would PATCH the same chat on every list refresh. Settle the gateway the write
-        // was SENT to, and only this generation's bookkeeping: after a switch the live maps
-        // describe the new gateway, and its same-id intent is not ours to clear.
-        updatePinIntent(key, null, { onlyRev: intent.rev, scope })
+        // Drop the doomed intent: the gateway will never apply this unpin for this profile/app, and
+        // leaving it journaled would PATCH the same chat on every list refresh. Settle the gateway
+        // the write was SENT to, and only this generation's bookkeeping: after a switch the live
+        // maps describe the new gateway, and its same-id intent is not ours to clear.
+        if (generation === scopeGeneration) {
+          // One pass: restore the painted row (the server still holds `pinned: true`) and settle
+          // the intent, so the restored row cannot be read mid-way as news to re-send.
+          batch(() => {
+            restorePinnedRow(id, false, key, row, generation, shouldRetry)
 
-        if (generation === scopeGeneration && inflight.get(key) === intent.rev) {
-          inflight.delete(key)
+            if (inflight.get(key) === intent.rev) {
+              inflight.delete(key)
+            }
+
+            updatePinIntent(key, null, { onlyRev: intent.rev, scope })
+          })
+        } else {
+          updatePinIntent(key, null, { onlyRev: intent.rev, scope })
         }
 
         return
       }
 
       if (generation === scopeGeneration && inflight.get(key) === intent.rev) {
+        // A transient failure (a 5xx, a dropped socket) leaves the server on `true`. Put the row
+        // back so the next click retries this unpin instead of reversing it; the intent stays
+        // journaled, and its retry paints and sends the unpin again.
+        restorePinnedRow(id, false, key, row, generation, shouldRetry)
         noteRefusedWrite(key, intent.rev, error)
         inflight.delete(key) // the next reconcile sends it again
       }
@@ -1083,12 +1201,22 @@ function flushPendingPins(intents: PinIntents): void {
           // and let the server's row win. `mirrored` is only ours to drop while this write's
           // generation is still live: after a switch it describes the new gateway, whose own
           // mirrored pin must survive this late refusal.
-          if (rev !== undefined) {
-            updatePinIntent(id, null, { onlyRev: rev, scope })
-          }
-
           if (generation === scopeGeneration) {
-            mirrored.delete(id)
+            // Restore what we painted before settling, in ONE pass: the row goes back to the
+            // server's `pinned: false`, and the pin set stops holding an id the server refused —
+            // otherwise the leftover painted row is read back as the server's answer and the
+            // refusal looks like a successful pin.
+            batch(() => {
+              restorePinnedRow(id, true, id, row, generation, shouldRetry)
+              mirrored.delete(id)
+
+              if (rev !== undefined) {
+                updatePinIntent(id, null, { onlyRev: rev, scope })
+              }
+            })
+            dropPinnedSession(id)
+          } else if (rev !== undefined) {
+            updatePinIntent(id, null, { onlyRev: rev, scope })
           }
 
           return
@@ -1416,46 +1544,80 @@ export function settleRemotePinWrite(
  * Unpin a chat the local pin set does not hold: a server-flag-only pin, a lineage alias, or a copy
  * on another connection. `unpinSession` only journals removals from `$pinnedSessionIds`, so for
  * those ids it was a silent no-op — the click never became an intent and the next list refresh
- * re-listed the chat. This journals exactly one `pinned: false` intent and reconciles once, so one
- * PATCH is sent.
+ * re-listed the chat. This journals one `pinned: false` intent per held id of that conversation
+ * and reconciles once.
  *
  * A row on another machine never moves this window's pin set (a same-ID chat on the active
- * connection keeps its pin); the journal names the row's owner and the PATCH routes there.
+ * connection keeps its pin) — but a held id with no active-connection twin is this window's own
+ * stale pin, and is released. The journal names the row's owner and the PATCH routes there.
  */
 export function unpinSessionDurable(sessionId: string, row?: SessionInfo): void {
-  const rowOwned = row != null && ownedByPinScopeForInstall(row)
+  // The clicked row's exact duplicate lives on another machine: this window's pin set is not its
+  // state.db, so the local set must not lose a same-ID chat of this window. A local toggle (tab,
+  // command center) can still have put that id in the set before the row's flag was known; release
+  // that hold only while no loaded row of this window answers to it.
+  if (row && !ownedByPinScopeForInstall(row)) {
+    const release = $pinnedSessionIds.get().includes(sessionId) && !loadedRowFor(sessionId)
 
-  if (row && !rowOwned) {
+    if (!release && row.pinned !== true) {
+      return
+    }
+
+    if (release) {
+      dropPinnedSession(sessionId)
+    }
+
     if (row.pinned !== true) {
       return
     }
-  } else {
-    const pins = $pinnedSessionIds.get()
-    // The clicked row's own id is its pin; a lineage alias is only the fallback. Scanning aliases
-    // first unpinned a chat of its own whose id happens to be an older tip of this one: with
-    // `['tip1', 'root']` held, clicking Unpin on `root` dropped separate chat `tip1` instead.
-    const exact = pins.find(candidate => candidate === sessionId)
-    const alias =
-      row && pins.find(candidate => sessionMatchesStoredId(row, candidate) && aliasOwnedByClickedRow(candidate, row))
-    const held = exact ?? alias
 
-    if (held) {
-      unpinSession(held)
+    journalDurableUnpin(sessionId, row)
 
-      return
-    }
-
-    if (!row || row.pinned !== true) {
-      return
-    }
+    return
   }
 
-  // A row on another machine journals under an owner-qualified key: machine B's and machine C's
-  // copies of one session id are different chats, and a bare id let one intent replace — or the
-  // in-flight check skip — the other (#148392). This window's own rows keep the legacy bare id.
-  const connectionId = trimmed(row?.connection_id) || null
+  // Every held id this conversation answers to: a pin made before a compression can sit under an
+  // older tip of the lineage, and one left behind repinned the chat on the next pass. An id that
+  // resolves to a separate chat on another machine or profile is that chat's pin, so it stays.
+  const held = $pinnedSessionIds.get().filter(candidate =>
+    row
+      ? candidate === sessionId
+        ? resolvesToClickedRowProfile(candidate, row)
+        : sessionMatchesStoredId(row, candidate) && aliasOwnedByClickedRow(candidate, row)
+      : candidate === sessionId
+  )
+
+  if (held.length) {
+    // One reconcile for the whole conversation: dropping them one by one let a pass in between see
+    // the remaining alias as a held pin and PATCH it again.
+    batch(() => {
+      for (const id of new Set(held)) {
+        unpinSession(id)
+      }
+    })
+
+    return
+  }
+
+  if (!row || row.pinned !== true) {
+    return
+  }
+
+  journalDurableUnpin(sessionId, row)
+}
+
+/** The journal entry one durable unpin of `row` belongs in. A row this window's pin scope owns
+ *  keeps the bare id its `pinSession` journals, so a later pin REPLACES this unpin instead of
+ *  racing it under a second key. Another machine's copy gets its owner-qualified slot: machine B's
+ *  and machine C's copies of one id are different chats (#148392). */
+function journalDurableUnpin(sessionId: string, row: SessionInfo | undefined): void {
+  const owned = row != null && ownedByPinScopeForInstall(row)
+  // An untagged row belongs to the primary pool even while another gateway is in front, so the
+  // journal must name the RESOLVED machine: a null connection let `resolvePinWriteRoute` fall back
+  // to the foreground gateway, which then edited (or 404'd) a same-id copy.
+  const connectionId = row ? rowConnectionId(row) : null
   const profile = trimmed(row?.profile) || null
-  const key = connectionId || profile ? pinIntentKey(sessionId, { connectionId, profile }) : sessionId
+  const key = owned ? sessionId : pinIntentKey(sessionId, { connectionId, profile })
 
   // Already the latest intent AND still on the wire: the flush pass owns it, and a second journal
   // entry would only re-send the same PATCH under a new revision. A journaled unpin whose write
@@ -1467,8 +1629,21 @@ export function unpinSessionDurable(sessionId: string, row?: SessionInfo): void 
     return
   }
 
-  recordPinIntent(sessionId, false, row, key)
+  recordPinIntent(sessionId, false, row ? { ...row, connection_id: connectionId } : undefined, key)
   reconcile()
+}
+
+/** Whether a held pin id names the clicked row's own chat in this profile. Pins omit the profile,
+ *  so an id that resolves to a same-id chat in another profile — or on another machine — is that
+ *  chat's pin, never this row's. */
+function resolvesToClickedRowProfile(candidate: string, row: SessionInfo): boolean {
+  const resolved = loadedRowFor(candidate)
+
+  return (
+    !resolved ||
+    (rowConnectionId(resolved) === rowConnectionId(row) &&
+      normalizeProfileKey(resolved.profile) === normalizeProfileKey(row.profile))
+  )
 }
 
 /** Whether a lineage alias the pin set holds may stand for the clicked row. An alias that resolves

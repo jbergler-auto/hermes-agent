@@ -79,7 +79,8 @@ import {
 import { $focusedStoredSessionId } from '@/store/session-focus'
 import { noteUserSessionOpen } from '@/store/session-open-intent'
 import { unpinSessionDurable } from '@/store/session-pin-sync'
-import { $sessionTiles, sessionOwnerOpenable } from '@/store/session-states'
+import { sessionRowForOwner } from '@/store/session-row-owner'
+import { $sessionTiles, knownOwnerForSession, sessionOwnerOpenable } from '@/store/session-states'
 import { reportPendingUpdateRun } from '@/store/shared-metrics'
 import { usePortalShell } from '@/store/shell-variant'
 import { $archivedSessions } from '@/store/sidebar-archive'
@@ -1059,12 +1060,14 @@ export function ContribWiring({ children }: { children: ReactNode }) {
 
   // Pin/unpin a session (keybind: the chat in front; chat header: main's own) —
   // pinned on the durable lineage-root id so it survives auto-compression.
-  const togglePin = useCallback((sessionId: null | string) => {
+  const togglePin = useCallback((sessionId: null | string, row?: SessionInfo) => {
     if (!sessionId) {
       return
     }
 
-    const session = ownerLookupSessionRows().find(s => sessionMatchesStoredId(s, sessionId))
+    // The clicked chat's own row: session ids are only unique per profile, so an id-only lookup
+    // can act on a same-id copy listed from another connection or profile (#92454).
+    const session = row ?? sessionRowForOwner(sessionId)
     const pinId = session ? sessionPinId(session) : sessionId
 
     if (session?.pinned === true || $pinnedSessionIds.get().includes(pinId)) {
@@ -1085,7 +1088,17 @@ export function ContribWiring({ children }: { children: ReactNode }) {
     requestGateway,
     startFreshSession: startFreshSessionDraft,
     toggleCommandCenter,
-    toggleSelectedPin: () => togglePin($focusedStoredSessionId.get())
+    toggleSelectedPin: () => {
+      const focusedId = $focusedStoredSessionId.get()
+      // A tile's own route, else the chat's recorded owner: the focused chat decides between
+      // same-id rows, not whichever copy the merged list happens to hold first.
+      const owner = knownOwnerForSession(focusedId)
+      const focusedRow = focusedId
+        ? sessionRowForOwner(focusedId, typeof owner === 'string' ? { profile: owner } : owner)
+        : undefined
+
+      togglePin(focusedId, focusedRow)
+    }
   })
 
   // Register the tab-strip "+" action (the generic renderer stays

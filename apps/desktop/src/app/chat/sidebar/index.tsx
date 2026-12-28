@@ -1649,7 +1649,7 @@ export function ChatSidebar({
                 onDeleteSession={onDeleteSession}
                 onResumeSession={onResumeSession}
                 onToggle={() => undefined}
-                onTogglePin={pinSession}
+                onTogglePin={sessionId => pinSession(sessionId)}
                 onToggleUnread={toggleUnread}
                 open
                 pinned={false}
@@ -1677,7 +1677,9 @@ export function ChatSidebar({
                 onReorderSessions={reorderPinned}
                 onResumeSession={onResumeSession}
                 onToggle={() => setSidebarPinsOpen(!pinsOpen)}
-                onTogglePin={id => unpinSessionDurable(id, sessionByAnyId.get(id))}
+                onTogglePin={(id, session) =>
+                  session ? unpinSessionDurable(id, session) : unpinSessionDurable(id)
+                }
                 onToggleUnread={toggleUnread}
                 open={pinsOpen}
                 pinned
@@ -1863,7 +1865,7 @@ export function ChatSidebar({
                 onReorderSessions={showAllProfiles ? undefined : reorderSessions}
                 onResumeSession={onResumeSession}
                 onToggle={() => setSidebarRecentsOpen(!agentsOpen)}
-                onTogglePin={pinSession}
+                onTogglePin={sessionId => pinSession(sessionId)}
                 onToggleUnread={toggleUnread}
                 open={agentsOpen}
                 pinned={false}
@@ -1934,7 +1936,7 @@ export function ChatSidebar({
                     onDeleteSession={onDeleteSession}
                     onResumeSession={onResumeSession}
                     onToggle={() => toggleSidebarMessagingOpen(group.sourceId)}
-                    onTogglePin={pinSession}
+                    onTogglePin={sessionId => pinSession(sessionId)}
                     onToggleUnread={toggleUnread}
                     open={messagingOpenIds.includes(group.sourceId)}
                     pinned={false}
