@@ -12,6 +12,31 @@ export interface SessionMutationIdentity {
   expected_generation?: number
 }
 
+/** Optional adjustments to one fenced mutation's contract. */
+export interface SessionMutationOptions {
+  /** A session import may fence a row that does not exist yet. */
+  importing?: boolean
+  /** Extra attempts after a stale-precondition refusal (see {@link STALE_PRECONDITION_RETRIES}). */
+  stalePreconditionRetries?: number
+  /** Asked before a stale-precondition retry re-reads the fence and replays the payload. `false`
+   *  means a newer edit of the same chat superseded this one (an unpin landing after the pin it
+   *  replaces), so the older payload must not be applied over it. */
+  shouldRetry?: () => boolean
+}
+
+/** The mutation stopped instead of replaying a payload a newer edit already superseded. Nothing
+ *  was written, and the newer edit owns the row. */
+export class SessionMutationSupersededError extends Error {
+  constructor() {
+    super('session_mutation_superseded')
+    this.name = 'SessionMutationSupersededError'
+  }
+}
+
+export function isSessionMutationSuperseded(error: unknown): boolean {
+  return error instanceof SessionMutationSupersededError || /session_mutation_superseded/.test(String(error))
+}
+
 /** Keep an ambiguous write's identity until the same intent is acknowledged.
  * Keys include the captured destination and payload; neither retries nor a
  * profile switch may silently refresh the precondition of a possibly committed edit.
@@ -48,8 +73,8 @@ export function createSessionMutationClient() {
   const pending = new Map<string, Promise<SessionMutationIdentity>>()
 
   return async function mutate<T>(key: string, read: () => Promise<SessionMutationSnapshot>,
-    send: (identity: SessionMutationIdentity) => Promise<T>, importing = false,
-    stalePreconditionRetries = 0): Promise<T> {
+    send: (identity: SessionMutationIdentity) => Promise<T>,
+    { importing = false, stalePreconditionRetries = 0, shouldRetry }: SessionMutationOptions = {}): Promise<T> {
     let prepared = pending.get(key)
     if (!prepared) {
       prepared = read().then(snapshot => {
@@ -88,7 +113,17 @@ export function createSessionMutationClient() {
         // (a retry of a newer intent) must keep its own fence.
         if (pending.get(key) === prepared) { pending.delete(key) }
         if (stalePreconditionRetries > 0 && isSessionMutationStalePrecondition(error)) {
-          return mutate(key, read, send, importing, stalePreconditionRetries - 1)
+          // A newer edit of this chat may own the row now (an unpin replacing the pin this
+          // payload carries). Re-reading this attempt's fence and replaying the payload would
+          // silently apply the older edit over the newer one, so end here — nothing was written.
+          if (shouldRetry && !shouldRetry()) {
+            throw new SessionMutationSupersededError()
+          }
+          return mutate(key, read, send, {
+            importing,
+            shouldRetry,
+            stalePreconditionRetries: stalePreconditionRetries - 1
+          })
         }
       }
       throw error

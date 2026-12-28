@@ -30,6 +30,7 @@ import {
   sessionMutationOwnerPin
 } from '@/api/client'
 import { setSessionPinnedRemote } from '@/hermes'
+import { translateNow } from '@/i18n'
 import {
   activeConnectionScopeSuffix,
   activeGatewayScopeSuffix,
@@ -40,10 +41,11 @@ import { $primaryGatewayRoute } from '@/store/gateway-primary-route'
 import { $pinnedSessionIds, adoptPinnedSession, dropPinnedSession, unpinSession } from '@/store/layout'
 import { notifyError } from '@/store/notifications'
 import {
-  journalPinIntent,
   type PinIntent,
+  pinIntentKey,
   type PinIntentRow,
   type PinIntents,
+  pinIntentSessionId,
   readPinIntents,
   setPinIntentSink,
   updatePinIntent,
@@ -70,6 +72,8 @@ import { sessionOwnerRouteFromRow } from '@/store/session-request-router'
 import { isSidebarSnapshotRow } from '@/store/sidebar-snapshot'
 import type { SessionInfo } from '@/types/hermes'
 
+import { isSessionMutationSuperseded } from '../../../shared/src/session-http-mutations'
+
 // pin ids we've successfully PATCHed pinned=true this session.
 const mirrored = new Set<string>()
 
@@ -80,7 +84,9 @@ const unverified = new Set<string>()
  *  bookkeeping, which now describes this one. */
 let scopeGeneration = 0
 
-/** Intents with a write out, id -> the rev it carries: one PATCH per edit, not one per reconcile. */
+/** Intents with a write out, journal key -> the rev it carries: one PATCH per edit, not one per
+ *  reconcile. Keys are owner-qualified for another machine's copy of a session id, so machine B's
+ *  and machine C's same-id chats each keep their own slot (#148392). */
 const inflight = new Map<string, number>()
 
 let lastRev = 0
@@ -92,18 +98,18 @@ const refusedWrites = new Map<string, { delay: number; retryAt: number; rev: num
 const REFUSED_RETRY_MS = 10_000
 const REFUSED_RETRY_MAX_MS = 15 * 60_000
 
-function noteRefusedWrite(id: string, rev: number | undefined, error: unknown): void {
+function noteRefusedWrite(key: string, rev: number | undefined, error: unknown): void {
   if (!isSessionNotFoundError(error) && !/storage_unavailable/.test(String((error as Error)?.message ?? error))) {
     return // offline, a restart, a conflict: the next reconcile sends it again
   }
 
-  const last = refusedWrites.get(id)
+  const last = refusedWrites.get(key)
   const delay = last?.rev === rev && last ? Math.min(last.delay * 2, REFUSED_RETRY_MAX_MS) : REFUSED_RETRY_MS
-  refusedWrites.set(id, { delay, retryAt: Date.now() + delay, rev })
+  refusedWrites.set(key, { delay, retryAt: Date.now() + delay, rev })
 }
 
-function awaitingRefusedRetry(id: string, rev: number | undefined): boolean {
-  const last = refusedWrites.get(id)
+function awaitingRefusedRetry(key: string, rev: number | undefined): boolean {
+  const last = refusedWrites.get(key)
 
   return Boolean(last && last.rev === rev && Date.now() < last.retryAt)
 }
@@ -120,27 +126,28 @@ function isPermanentPinRefusal(error: unknown): boolean {
 /** One toast per chat/action/cause: a list refresh retrying the same failure must not stack copies. */
 const refusedNotices = new Set<string>()
 
-function announcePinWriteFailure(id: string, pinned: boolean, error: unknown): void {
+function announcePinWriteFailure(key: string, id: string, pinned: boolean, error: unknown): void {
   const detail = String((error as Error)?.message ?? error)
-  const key = `${id}\0${pinned ? 'pin' : 'unpin'}\0${detail.slice(0, 120)}`
+  const notice = `${key}\0${pinned ? 'pin' : 'unpin'}\0${detail.slice(0, 120)}`
 
   console.warn(`[pin-sync] ${pinned ? 'pin' : 'unpin'} write refused for ${id}:`, error)
 
-  if (refusedNotices.has(key)) {
+  if (refusedNotices.has(notice)) {
     return
   }
 
-  refusedNotices.add(key)
-  notifyError(error, pinned ? 'Could not pin this chat' : 'Could not unpin this chat', {
-    id: `pin-sync:${key}`
+  refusedNotices.add(notice)
+  // Classic wording says "session", the redesigned shell's overlay says "chat".
+  notifyError(error, translateNow(pinned ? 'sidebar.row.pinFailed' : 'sidebar.row.unpinFailed'), {
+    id: `pin-sync:${notice}`
   })
 }
 
 /** A fresh edit of `id` is a fresh verdict: drop the dedup of its earlier refusals so an explicit
  *  user retry (a new rev) surfaces the toast again instead of failing silently. Background retries
  *  of the same rev keep the entry, so one refusal is still announced once per chat/action/cause. */
-function clearRefusedNotices(id: string): void {
-  const prefix = `${id}\0`
+function clearRefusedNotices(key: string): void {
+  const prefix = `${key}\0`
 
   for (const key of refusedNotices) {
     if (key.startsWith(prefix)) {
@@ -159,17 +166,17 @@ function needsPinMigration(row: SessionInfo): boolean {
  * from a page or drops for a gone chat matches the server. The owner is recorded now, so a replay
  * after a restart writes this chat, not a same-id one in the ambient profile.
  */
-function recordPinIntent(id: string, pinned: boolean, pinnedRow?: PinIntentRow): void {
+function recordPinIntent(id: string, pinned: boolean, pinnedRow?: PinIntentRow, key = id): void {
   const row = pinnedRow ?? loadedRowFor(id)
-  lastRev = Math.max(Date.now(), lastRev + 1, (readPinIntents()[id]?.rev ?? 0) + 1)
-  updatePinIntent(id, {
+  lastRev = Math.max(Date.now(), lastRev + 1, (readPinIntents()[key]?.rev ?? 0) + 1)
+  updatePinIntent(key, {
     pinned,
     rev: lastRev,
     profile: row?.profile?.trim() || null,
     connectionId: row?.connection_id?.trim() || null
   })
   countLocalToggle(id)
-  clearRefusedNotices(id)
+  clearRefusedNotices(key)
 
   if (pinned) {
     unverified.delete(id)
@@ -178,12 +185,12 @@ function recordPinIntent(id: string, pinned: boolean, pinnedRow?: PinIntentRow):
 
 /** The acknowledged edit leaves the journal of the gateway it was sent to, unless the user has
  *  edited the pin again since. */
-function settleIntent(id: string, rev: number, scope: string, generation: number): void {
-  updatePinIntent(id, null, { onlyRev: rev, scope })
+function settleIntent(key: string, rev: number, scope: string, generation: number): void {
+  updatePinIntent(key, null, { onlyRev: rev, scope })
 
   if (generation === scopeGeneration) {
-    if (inflight.get(id) === rev) {
-      inflight.delete(id)
+    if (inflight.get(key) === rev) {
+      inflight.delete(key)
     }
 
     // The page may have moved on while the write was out: the write guard decides what it shows.
@@ -661,8 +668,37 @@ function resolvePinWriteRoute(id: string, row: SessionInfo | undefined, intent?:
   return { connectionId, effectiveConnectionId, ownerPin, profile, resolvedProfile, scope }
 }
 
+/**
+ * Whether a write that carries this edit is still the user's latest word about the chat.
+ *
+ * Pins and unpins use different mutation keys, so they can be out at the same time. When the
+ * newer edit commits first, the older one gets a stale-precondition refusal; its retry would
+ * re-read the fence and re-send `pinned: true` over the newer unpin, silently undoing it. A
+ * journaled edit is superseded once its key carries another revision; the local count covers the
+ * migration write that has no journal entry. Asked by both the shared retry gate and this
+ * module's failure path.
+ */
+function pinWriteIntentGuard(id: string, key: string, rev: number | undefined): () => boolean {
+  if (rev === undefined) {
+    // A migration write has no journal entry of its own: any edit of the chat now, or any intent
+    // that appeared since dispatch (the local count moves with the user's own toggles), is newer.
+    const toggles = localPinToggleCount(id)
+
+    return () => localPinToggleCount(id) === toggles && !readPinIntents()[key]
+  }
+
+  return () => readPinIntents()[key]?.rev === rev
+}
+
 /** PATCH the flag, guarding reads against pages that predate the write. */
-function writePin(id: string, pinned: boolean, row: SessionInfo | undefined, intent?: PinIntent): Promise<void> {
+function writePin(
+  id: string,
+  pinned: boolean,
+  row: SessionInfo | undefined,
+  intent: PinIntent | undefined,
+  key: string,
+  shouldRetry: () => boolean
+): Promise<void> {
   const { connectionId, effectiveConnectionId, ownerPin, profile, resolvedProfile, scope } = resolvePinWriteRoute(
     id,
     row,
@@ -675,7 +711,7 @@ function writePin(id: string, pinned: boolean, row: SessionInfo | undefined, int
     (!intent.routeLocked || intent.profile !== resolvedProfile || intent.connectionId !== effectiveConnectionId)
   ) {
     updatePinIntent(
-      id,
+      key,
       { ...intent, profile: resolvedProfile, connectionId: effectiveConnectionId, routeLocked: true },
       { onlyRev: intent.rev }
     )
@@ -698,7 +734,7 @@ function writePin(id: string, pinned: boolean, row: SessionInfo | undefined, int
 
   const generation = scopeGeneration
 
-  return setSessionPinnedRemote(id, pinned, scope).then(
+  return setSessionPinnedRemote(id, pinned, scope, { shouldRetry }).then(
     () => {
       // Deliberately NOT cleared here: a list request issued before this PATCH
       // can still land after the ack carrying the pre-write value. The guard
@@ -919,46 +955,78 @@ function reconcile(): void {
 }
 
 /** PATCH pinned=false for an unpin the user made; journaled until the gateway acknowledges it. */
-function sendUnpin(id: string, intent: PinIntent): void {
+function sendUnpin(key: string, intent: PinIntent): void {
+  const id = pinIntentSessionId(key)
   const scope = activeGatewayScopeSuffix()
   const generation = scopeGeneration
   const row = loadedRowFor(id)
-  inflight.set(id, intent.rev)
+  const shouldRetry = pinWriteIntentGuard(id, key, intent.rev)
+  inflight.set(key, intent.rev)
 
-  void writePin(id, false, row, intent).then(
+  void writePin(id, false, row, intent, key, shouldRetry).then(
     () => {
-      settleIntent(id, intent.rev, scope, generation)
+      settleIntent(key, intent.rev, scope, generation)
     },
     (error: unknown) => {
       if (isSessionNotFoundError(error)) {
         // The chat is gone on the profile it was unpinned in: nothing is left to unpin.
-        settleIntent(id, intent.rev, scope, generation)
+        settleIntent(key, intent.rev, scope, generation)
 
         return
       }
 
-      announcePinWriteFailure(id, false, error)
+      if (generation === scopeGeneration && isSupersededPinWrite(error, shouldRetry)) {
+        settleSupersededPinIntent(id, key, intent.rev, scope)
+
+        return
+      }
+
+      announcePinWriteFailure(key, id, false, error)
 
       if (isPermanentPinRefusal(error)) {
         // Drop the doomed intent: a "keep" write is refused for this profile/app, and leaving it
         // journaled would PATCH the same chat on every list refresh. Settle the gateway the write
         // was SENT to, and only this generation's bookkeeping: after a switch the live maps
         // describe the new gateway, and its same-id intent is not ours to clear.
-        updatePinIntent(id, null, { onlyRev: intent.rev, scope })
+        updatePinIntent(key, null, { onlyRev: intent.rev, scope })
 
-        if (generation === scopeGeneration && inflight.get(id) === intent.rev) {
-          inflight.delete(id)
+        if (generation === scopeGeneration && inflight.get(key) === intent.rev) {
+          inflight.delete(key)
         }
 
         return
       }
 
-      if (generation === scopeGeneration && inflight.get(id) === intent.rev) {
-        noteRefusedWrite(id, intent.rev, error)
-        inflight.delete(id) // the next reconcile sends it again
+      if (generation === scopeGeneration && inflight.get(key) === intent.rev) {
+        noteRefusedWrite(key, intent.rev, error)
+        inflight.delete(key) // the next reconcile sends it again
       }
     }
   )
+}
+
+/** A refusal that says nothing was written, for an edit a newer one already replaced: drop this
+ *  edit quietly — re-pinning or re-unpinning behind the user's latest word would be the bug. */
+function isSupersededPinWrite(error: unknown, shouldRetry: () => boolean): boolean {
+  return isSessionMutationSuperseded(error) || !shouldRetry()
+}
+
+/** Settle `key`'s superseded edit without touching the intent that replaced it. */
+function settleSupersededPinIntent(id: string, key: string, rev: number | undefined, scope: string): void {
+  if (rev !== undefined) {
+    updatePinIntent(key, null, { onlyRev: rev, scope })
+  }
+
+  if (rev !== undefined && inflight.get(key) === rev) {
+    inflight.delete(key)
+  }
+
+  // The row is the newer intent's now; ours must not keep a later pass quiet about it.
+  if (!readPinIntents()[key]?.pinned) {
+    mirrored.delete(id)
+  }
+
+  reconcile()
 }
 
 /** Write the pending pins whose rows have loaded; unresolved ids (row not loaded yet) retry on the
@@ -990,16 +1058,24 @@ function flushPendingPins(intents: PinIntents): void {
     const generation = scopeGeneration
     const scope = activeGatewayScopeSuffix()
     const rev = intent?.rev
+    const shouldRetry = pinWriteIntentGuard(id, id, rev)
 
     // The owner recorded with the pin, not whichever same-id row came first in the loaded list.
-    void writePin(id, true, row, intent).then(
+    void writePin(id, true, row, intent, id, shouldRetry).then(
       () => {
         if (rev !== undefined) {
           settleIntent(id, rev, scope, generation)
         }
       },
       (error: unknown) => {
-        announcePinWriteFailure(id, true, error)
+        if (generation === scopeGeneration && isSupersededPinWrite(error, shouldRetry)) {
+          // A newer edit of this chat (an unpin made while this pin was out) owns it now.
+          settleSupersededPinIntent(id, id, rev, scope)
+
+          return
+        }
+
+        announcePinWriteFailure(id, id, true, error)
 
         if (isPermanentPinRefusal(error)) {
           // The profile may never keep this chat (or the client is too old to ask). Re-sending on
@@ -1031,11 +1107,12 @@ function flushPendingPins(intents: PinIntents): void {
 
 /** Unpins the user made that no write has carried yet (now, or before a restart). */
 function flushUnpinIntents(current: ReadonlySet<string>, intents: PinIntents): void {
-  for (const [id, intent] of Object.entries(intents)) {
-    if (intent.pinned || inflight.get(id) === intent.rev || awaitingRefusedRetry(id, intent.rev)) {
+  for (const [key, intent] of Object.entries(intents)) {
+    if (intent.pinned || inflight.get(key) === intent.rev || awaitingRefusedRetry(key, intent.rev)) {
       continue
     }
 
+    const id = pinIntentSessionId(key)
     // An intent journalled for another machine's copy of this id must not drop a same-ID pin
     // held here: the active connection's chat keeps its flag while that copy is unpinned.
     const intentConnection = trimmed(intent.connectionId)
@@ -1050,7 +1127,7 @@ function flushUnpinIntents(current: ReadonlySet<string>, intents: PinIntents): v
     if (!isSessionRemovalPending(id)) {
       // Removal owns the durable write; a separate unpin would race its
       // revision snapshot. Archive clears the pin in the same PATCH.
-      sendUnpin(id, intent)
+      sendUnpin(key, intent)
     }
   }
 }
@@ -1084,7 +1161,9 @@ function reconcileInner(): void {
   const intents = readPinIntents()
   // A pin another window of this gateway made is the user's too, though that window's copy of the
   // shared pin list may have been written over since.
-  const missing = Object.keys(intents).filter(id => intents[id].pinned && !$pinnedSessionIds.get().includes(id))
+  const missing = Object.keys(intents).filter(
+    id => id === pinIntentSessionId(id) && intents[id].pinned && !$pinnedSessionIds.get().includes(id)
+  )
 
   if (missing.length) {
     withoutPinIntent(() => missing.forEach(id => adoptPinnedSession(id)))
@@ -1344,14 +1423,21 @@ export function settleRemotePinWrite(
  * connection keeps its pin); the journal names the row's owner and the PATCH routes there.
  */
 export function unpinSessionDurable(sessionId: string, row?: SessionInfo): void {
-  if (row && !ownedByPinScopeForInstall(row)) {
+  const rowOwned = row != null && ownedByPinScopeForInstall(row)
+
+  if (row && !rowOwned) {
     if (row.pinned !== true) {
       return
     }
   } else {
-    const held = $pinnedSessionIds
-      .get()
-      .find(candidate => candidate === sessionId || (row != null && sessionMatchesStoredId(row, candidate)))
+    const pins = $pinnedSessionIds.get()
+    // The clicked row's own id is its pin; a lineage alias is only the fallback. Scanning aliases
+    // first unpinned a chat of its own whose id happens to be an older tip of this one: with
+    // `['tip1', 'root']` held, clicking Unpin on `root` dropped separate chat `tip1` instead.
+    const exact = pins.find(candidate => candidate === sessionId)
+    const alias =
+      row && pins.find(candidate => sessionMatchesStoredId(row, candidate) && aliasOwnedByClickedRow(candidate, row))
+    const held = exact ?? alias
 
     if (held) {
       unpinSession(held)
@@ -1364,16 +1450,44 @@ export function unpinSessionDurable(sessionId: string, row?: SessionInfo): void 
     }
   }
 
+  // A row on another machine journals under an owner-qualified key: machine B's and machine C's
+  // copies of one session id are different chats, and a bare id let one intent replace — or the
+  // in-flight check skip — the other (#148392). This window's own rows keep the legacy bare id.
+  const connectionId = trimmed(row?.connection_id) || null
+  const profile = trimmed(row?.profile) || null
+  const key = connectionId || profile ? pinIntentKey(sessionId, { connectionId, profile }) : sessionId
+
   // Already the latest intent AND still on the wire: the flush pass owns it, and a second journal
   // entry would only re-send the same PATCH under a new revision. A journaled unpin whose write
   // already failed is not that: this click is an explicit retry, so mint a fresh revision — which
   // also bypasses the refusal backoff the failed rev booked — and reconcile.
-  const existing = readPinIntents()[sessionId]
+  const existing = readPinIntents()[key]
 
-  if (existing?.pinned === false && inflight.get(sessionId) === existing.rev) {
+  if (existing?.pinned === false && inflight.get(key) === existing.rev) {
     return
   }
 
-  journalPinIntent(sessionId, false, row)
+  recordPinIntent(sessionId, false, row, key)
   reconcile()
+}
+
+/** Whether a lineage alias the pin set holds may stand for the clicked row. An alias that resolves
+ *  to a same-id chat on another machine or profile — or that another loaded chat answers to as its
+ *  own pin — is that chat's pin, never the clicked row's. */
+function aliasOwnedByClickedRow(candidate: string, row: SessionInfo): boolean {
+  const connection = rowConnectionId(row)
+  const profile = normalizeProfileKey(row.profile)
+  const resolved = loadedRowFor(candidate)
+
+  if (resolved && (rowConnectionId(resolved) !== connection || normalizeProfileKey(resolved.profile) !== profile)) {
+    return false
+  }
+
+  return !loadedSessionRows().some(
+    other =>
+      other.id !== row.id &&
+      sessionPinId(other) === candidate &&
+      rowConnectionId(other) === connection &&
+      normalizeProfileKey(other.profile) === profile
+  )
 }

@@ -21,6 +21,7 @@ import {
   createSessionMutationClient,
   isPinOnlySessionMutationPayload,
   type SessionMutationIdentity,
+  type SessionMutationOptions,
   type SessionMutationSnapshot,
   STALE_PRECONDITION_RETRIES
 } from '../../../shared/src/session-http-mutations'
@@ -455,7 +456,7 @@ export function mutateSessionFenced<T>(
   key: string,
   read: () => Promise<SessionMutationSnapshot>,
   send: (identity: Partial<SessionMutationIdentity>) => Promise<T>,
-  stalePreconditionRetries = 0
+  options: SessionMutationOptions = {}
 ): Promise<T> {
   return runSessionMutation(
     key,
@@ -470,8 +471,7 @@ export function mutateSessionFenced<T>(
         throw error
       }),
     send,
-    false,
-    stalePreconditionRetries
+    options
   ).catch(error => {
     if (!(error instanceof MissingMutationSnapshotRoute)) {
       throw error
@@ -500,7 +500,8 @@ export async function mutateSessionHttp<T>(
   profile?: ProfileScope,
   beforeSend?: (identity: Partial<SessionMutationIdentity>) => void,
   revalidate?: () => Promise<void>,
-  after?: Promise<unknown>
+  after?: Promise<unknown>,
+  options: SessionMutationOptions = {}
 ): Promise<T> {
   // Null is the window's v1 route (its primary, local or remote); defaulting it to
   // the registry's 'local' source would pin a remote primary's edits to this machine.
@@ -555,7 +556,7 @@ export async function mutateSessionHttp<T>(
     key,
     () => hermesApi<SessionMutationSnapshot>({ ...scope, path: `${path}/mutation-snapshot${suffix}` }),
     send,
-    stalePreconditionRetries
+    { ...options, stalePreconditionRetries }
   )
 }
 
@@ -568,12 +569,21 @@ export function setSessionArchived(id: string, archived: boolean, profile?: Prof
   )
 }
 
-export function setSessionPinnedRemote(id: string, pinned: boolean, profile?: ProfileScope): Promise<{ ok: boolean }> {
+export function setSessionPinnedRemote(
+  id: string,
+  pinned: boolean,
+  profile?: ProfileScope,
+  options?: SessionMutationOptions
+): Promise<{ ok: boolean }> {
   return mutateSessionHttp(
     id,
     'PATCH',
     { pinned },
-    profile && typeof profile === 'object' ? profile : sessionWriteProfile(profile)
+    profile && typeof profile === 'object' ? profile : sessionWriteProfile(profile),
+    undefined,
+    undefined,
+    undefined,
+    options
   )
 }
 

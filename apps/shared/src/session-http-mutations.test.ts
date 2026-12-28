@@ -4,6 +4,7 @@ import {
   createSessionMutationClient,
   isPinOnlySessionMutationPayload,
   isSessionMutationStalePrecondition,
+  isSessionMutationSuperseded,
   type SessionMutationIdentity,
   type SessionMutationSnapshot,
   STALE_PRECONDITION_RETRIES
@@ -40,8 +41,7 @@ function script(revisions: number[], sendResults: Array<'conflict' | Error | 'ok
       if (outcome instanceof Error) { throw outcome }
       return { ok: true }
     },
-    false,
-    STALE_PRECONDITION_RETRIES
+    { stalePreconditionRetries: STALE_PRECONDITION_RETRIES }
   )
 
   return { reads, sends, run }
@@ -89,8 +89,7 @@ describe('stale-precondition retries', () => {
         expect(identity.expected_generation).toBe(2)
         return { ok: true }
       },
-      false,
-      STALE_PRECONDITION_RETRIES
+      { stalePreconditionRetries: STALE_PRECONDITION_RETRIES }
     )
 
     expect(result).toEqual({ ok: true })
@@ -143,6 +142,76 @@ describe('stale-precondition retries', () => {
     expect(isSessionMutationStalePrecondition(new Error('stale_generation'))).toBe(true)
     expect(isSessionMutationStalePrecondition(new Error('permission_denied'))).toBe(false)
     expect(isSessionMutationStalePrecondition(new TypeError('Failed to fetch'))).toBe(false)
+  })
+})
+
+describe('superseded intents', () => {
+  const PIN_KEY = '["scope","sess-1","PATCH",{"pinned":true}]'
+
+  it('stops before re-reading and replaying a pin a newer unpin superseded', async () => {
+    let reads = 0
+    let writes = 0
+    const mutate = createSessionMutationClient()
+
+    // The older pin's first write loses the revision to the newer unpin that committed first.
+    const run = mutate(
+      PIN_KEY,
+      async () => {
+        reads += 1
+        return snapshot(12)
+      },
+      async () => {
+        writes += 1
+        throw new Error('409: {"detail":"revision_conflict"}')
+      },
+      { stalePreconditionRetries: STALE_PRECONDITION_RETRIES, shouldRetry: () => false }
+    )
+
+    const error = await run.catch((cause: unknown) => cause)
+
+    expect(isSessionMutationSuperseded(error)).toBe(true)
+    // One snapshot, one write: no fresh fence was read for a payload the user replaced.
+    expect(reads).toBe(1)
+    expect(writes).toBe(1)
+  })
+
+  it('still re-fences while the caller says this intent is the latest word', async () => {
+    let reads = 0
+    let writes = 0
+    const mutate = createSessionMutationClient()
+
+    await expect(mutate(
+      PIN_KEY,
+      async () => {
+        reads += 1
+        return snapshot(reads)
+      },
+      async () => {
+        writes += 1
+
+        if (writes === 1) {
+          throw new Error('409: {"detail":"revision_conflict"}')
+        }
+
+        return { ok: true }
+      },
+      { stalePreconditionRetries: STALE_PRECONDITION_RETRIES, shouldRetry: () => true }
+    )).resolves.toEqual({ ok: true })
+    expect(reads).toBe(2)
+    expect(writes).toBe(2)
+  })
+
+  it('asks the caller only about retryable refusals', async () => {
+    const asked: string[] = []
+    const mutate = createSessionMutationClient()
+
+    await expect(mutate(
+      PIN_KEY,
+      async () => snapshot(3),
+      async () => { throw new Error('403: {"detail":"permission_denied"}') },
+      { stalePreconditionRetries: STALE_PRECONDITION_RETRIES, shouldRetry: () => { asked.push('called'); return true } }
+    )).rejects.toThrow('permission_denied')
+    expect(asked).toEqual([])
   })
 })
 

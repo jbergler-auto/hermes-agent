@@ -19,6 +19,31 @@ export interface PinIntent {
 
 export type PinIntents = Record<string, PinIntent>
 
+/** A NUL never appears in a session id, so it can separate the id from its owner. */
+const PIN_INTENT_OWNER_SEPARATOR = '\u0000'
+
+/** The journal key one edit lives under. The bare session id names this window's own scope and is
+ *  the format earlier releases wrote, so existing entries stay readable. An edit of a same-id copy
+ *  on another machine or profile is owner-qualified: machine B's and machine C's copies of one id
+ *  then keep separate intents instead of overwriting — or skipping — each other (#148392). */
+export function pinIntentKey(id: string, owner?: { connectionId?: null | string; profile?: null | string }): string {
+  const connectionId = owner?.connectionId?.trim() || ''
+  const profile = owner?.profile?.trim() || ''
+
+  if (!connectionId && !profile) {
+    return id
+  }
+
+  return [id, connectionId, profile].join(PIN_INTENT_OWNER_SEPARATOR)
+}
+
+/** The session id a journal key targets, whatever owner it was qualified with. */
+export function pinIntentSessionId(key: string): string {
+  const separator = key.indexOf(PIN_INTENT_OWNER_SEPARATOR)
+
+  return separator === -1 ? key : key.slice(0, separator)
+}
+
 function sanitizeIntents(value: unknown): PinIntents {
   const intents: PinIntents = {}
 
